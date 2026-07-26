@@ -1,0 +1,110 @@
+---
+id: KB-FND-003
+type: knowledge
+title: Decode
+slug: /fundamentals/decode
+summary: 在已有 KV Cache 上自回归地逐步生成输出 token，是 TPOT、ITL 和流式体验的核心执行阶段。
+status: DRAFT
+created_at: "2026-07-26"
+updated_at: "2026-07-26"
+verified_at: null
+engine_version: null
+request_path_node: GPU / Decode
+tags:
+  - Decode
+  - TPOT
+  - ITL
+  - Bandwidth
+aliases:
+  - generation phase
+  - 解码阶段
+related:
+  - KB-FND-001
+  - KB-FND-002
+  - KB-SRV-001
+---
+
+<LearningStatus value="UNDERSTOOD" />
+
+## 一句话解释
+
+Decode 在已有上下文上一次生成一个新 token：读取历史 KV、计算当前位置、采样结果，再把新 K/V 追加到缓存。
+
+## 单步数据流
+
+每一个 Decode Step 都经历：
+
+```text
+latest token
+→ embedding
+→ read historical KV
+→ attention + MLP
+→ logits
+→ sampling
+→ append new KV
+→ next token
+```
+
+一个请求必须串行等待自己的上一步，但引擎可以把多个请求的当前 step 合并，形成 Continuous Batching。
+
+## 为什么它常受带宽影响
+
+单个 Decode Step 的新计算量相对有限，却要读取模型权重和不断增长的 KV Cache。很多常见配置因此表现出 Memory-bandwidth-bound 倾向。
+
+这仍然是需要测量的判断，不是定义。批量、量化、MoE、投机解码、硬件拓扑和内核都会改变算术强度。
+
+<Formula caption="TPOT 与 ITL 的起止点必须在实验报告中写清楚。">
+  streaming duration ≈ output_tokens × TPOT
+</Formula>
+
+上式只用于直觉：首 token、最后一次 flush、网络缓冲和采样开销会让端到端时间不完全等于简单乘积。
+
+## 关键指标
+
+- TPOT：首 token 后平均每个输出 token 的时间；
+- ITL：相邻输出之间的时间分布，更容易暴露抖动；
+- Output Tokens：生成工作量；
+- Running / Waiting：批次是否饱和；
+- KV Cache Usage：上下文增长带来的状态压力；
+- Preemption：请求是否因资源不足被打断。
+
+| 症状 | 可能方向 | 还需排除 |
+| --- | --- | --- |
+| TTFT 正常、TPOT 上升 | Decode 侧压力 | 慢客户端、Flush |
+| ITL 偶发尖峰 | 调度或抢占 | GC、网络抖动 |
+| 并发增加但吞吐不涨 | 带宽或调度饱和 | Workload 改变 |
+
+<Misconception correction="引擎会在每个调度周期重组活动请求；连续批处理描述的是动态加入和退出，而不是等所有序列同时完成。">
+  Continuous Batching 是把固定一组请求从头到尾锁在同一个批次。
+</Misconception>
+
+## 如何验证瓶颈
+
+使用相同 Prompt 分布，分别改变输出长度与并发：
+
+1. 短输出用于观察调度开销；
+2. 长输出放大 Decode 阶段；
+3. 记录 TPOT、ITL、吞吐、KV 使用率和抢占；
+4. 用 GPU 指标确认是计算、带宽还是利用率问题。
+
+必须同时记录客户端读取速度；否则慢消费者造成的背压可能被误判为模型 Decode 变慢。
+
+## 与其他概念的关系
+
+- [[Prefill]] 产生 Decode 的初始上下文；
+- [[KV Cache]] 随每个输出 token 增长；
+- [[SSE]] 把 Decode 结果包装成协议事件并向客户端 flush；
+- [[Cancellation]] 决定客户端放弃后，Decode 能多快真正停止。
+
+## 验收问题
+
+1. 为什么单请求 Decode 不能在 token 维度并行？
+2. TPOT 与 ITL 各自更适合发现什么问题？
+3. 如何避免把慢客户端误判为 GPU 生成变慢？
+
+## 参考资料
+
+- [vLLM 文档](https://docs.vllm.ai/)
+- [Hugging Face Transformers：KV Cache strategies](https://huggingface.co/docs/transformers/kv_cache)
+
+<VersionBadge value="机制页草稿 · 未绑定引擎版本" />

@@ -1,0 +1,103 @@
+---
+id: KB-FND-002
+type: knowledge
+title: Prefill
+slug: /fundamentals/prefill
+summary: 并行处理输入 token、建立初始 KV Cache，并决定用户等待首个输出前的大部分模型计算。
+status: DRAFT
+created_at: "2026-07-26"
+updated_at: "2026-07-26"
+verified_at: null
+engine_version: null
+request_path_node: GPU / Prefill
+tags:
+  - Prefill
+  - TTFT
+  - Compute
+  - Prompt
+aliases:
+  - prompt phase
+  - 输入阶段
+related:
+  - KB-FND-001
+  - KB-FND-003
+  - KB-SRV-001
+---
+
+<LearningStatus value="UNDERSTOOD" />
+
+## 一句话解释
+
+Prefill 是模型一次性处理输入序列、为每层生成初始 KV Cache 的阶段；它发生在第一个输出 token 之前。
+
+## 请求经过了什么
+
+1. Gateway 完成准入与路由；
+2. Tokenizer 得到 Prompt Tokens；
+3. 引擎调度器把 Prompt 放入批次；
+4. GPU 并行处理多个输入位置；
+5. 每层写入对应的 K/V；
+6. 最后位置产生 logits，采样得到首个输出 token。
+
+因此，端到端 TTFT 不等于 Prefill 时间：
+
+<Formula caption="边界必须由 Trace 或明确的时间戳定义。">
+  E2E TTFT = Gateway 前处理 + Queue + Backend 连接 + Prefill + 首事件解析 + Client Flush
+</Formula>
+
+## 资源特征
+
+Prefill 能在序列维度并行，通常比单步 Decode 更容易利用 GPU 计算能力；但“Prefill 一定 Compute-bound”不是普适结论。模型结构、序列长度、批量、量化方式和硬件都会改变瓶颈。
+
+长 Prompt 带来两类成本：
+
+- 当前请求需要更多 Attention 与 MLP 计算；
+- 后续 [[Decode]] 需要读取更大的 [[KV Cache]]。
+
+<Callout type="tradeoff" title="Chunked Prefill 的取舍">
+  把长 Prompt 拆成多个调度块，可以避免一个 Prefill 长时间占满批次，但会增加调度复杂度，并改变 Prefill 与 Decode 的交错方式。
+</Callout>
+
+## 关键指标
+
+| 指标 | 回答的问题 |
+| --- | --- |
+| Prompt Tokens | 进入模型的输入规模是多少？ |
+| Queue Time | 慢发生在执行前还是执行中？ |
+| Backend TTFT | 引擎从接收请求到首个输出花了多久？ |
+| E2E TTFT | 用户真正等待了多久？ |
+| KV Cache Usage | Prefill 后留下了多少持续状态压力？ |
+
+<Misconception correction="一个 event 可能包含多个增量，也可能不含普通文本；token、模型步和协议事件属于不同层级。">
+  Prefill 完成后，服务器发出的第一个 SSE event 就一定等于第一个 token。
+</Misconception>
+
+## 一个验证实验
+
+固定输出长度与并发，只改变 Prompt 长度，例如 128、1K、4K：
+
+- 对比 Backend TTFT 与 E2E TTFT；
+- 记录 Queue Time，避免把排队误算成模型计算；
+- 记录 Prefill Throughput；
+- 观察 KV 使用率在首 token 后的变化。
+
+实验应先热身并固定 Chat Template，否则 Token 数与内核选择变化会污染结论。
+
+## 与其他概念的关系
+
+- [[KV Cache]] 是 Prefill 留给后续步骤的状态；
+- [[Decode]] 消费这些状态并逐步扩展序列；
+- [[SSE]] 负责把首个可用输出传给客户端，但不定义模型内部何时完成 Prefill。
+
+## 验收问题
+
+1. 为什么 E2E TTFT 与 Backend TTFT 必须分开？
+2. 为什么只增加 Prompt 长度时，TPOT 也可能变化？
+3. Chunked Prefill 试图缓解哪类调度问题？
+
+## 参考资料
+
+- [vLLM 文档](https://docs.vllm.ai/)
+- [Hugging Face Transformers：KV Cache strategies](https://huggingface.co/docs/transformers/kv_cache)
+
+<VersionBadge value="机制页草稿 · 待真实 GPU 环境验证" />

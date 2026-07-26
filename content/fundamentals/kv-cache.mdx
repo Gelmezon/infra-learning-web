@@ -1,0 +1,119 @@
+---
+id: KB-FND-001
+type: knowledge
+title: KV Cache
+slug: /fundamentals/kv-cache
+summary: 缓存历史 token 的 Key 与 Value，避免自回归 Decode 重复计算，同时把长上下文和高并发转化为显存压力。
+status: DRAFT
+created_at: "2026-07-26"
+updated_at: "2026-07-26"
+verified_at: null
+engine_version: null
+request_path_node: KV Cache
+tags:
+  - KV Cache
+  - Memory
+  - Attention
+  - TTFT
+aliases:
+  - KV缓存
+  - key value cache
+related:
+  - KB-FND-002
+  - KB-FND-003
+  - KB-SRV-003
+  - EXP-001
+---
+
+<LearningStatus value="UNDERSTOOD" />
+
+## 一句话解释
+
+KV Cache 保存 Attention 已经计算过的 Key 和 Value；生成下一个 token 时，只需要计算新位置并读取历史缓存，而不用重算整段前缀。
+
+<Callout title="请求链路中的位置">
+  它位于引擎调度器与 GPU 显存之间：调度器决定哪些请求拥有 KV Block，GPU 在 Prefill 时写入、在 Decode 时持续读取并追加。
+</Callout>
+
+## 它解决什么问题
+
+自回归生成每一步都依赖之前的 token。没有缓存时，第 `t` 步需要重新计算前 `t-1` 个位置的 K/V；有缓存后，历史位置可直接复用。
+
+这减少重复计算，但把问题转化为状态管理：
+
+- 序列越长，单请求缓存越大；
+- 并发越高，同时驻留的缓存越多；
+- 显存接近上限时，引擎可能排队、抢占、重计算或拒绝新请求；
+- Block 分配会引入内部碎片，理论公式不是实际占用的全部。
+
+## 显存如何估算
+
+对标准 Attention 结构，忽略对齐、Block 与运行时开销时：
+
+<Formula caption="K 和 V 各一份，因此公式开头是 2。">
+  KV bytes = 2 × layers × kv_heads × head_dim × cached_tokens × dtype_bytes
+</Formula>
+
+假设模型有 32 层、8 个 KV Heads、Head Dimension 为 128，单序列缓存 4096 个 token，KV 使用 BF16：
+
+```text
+2 × 32 × 8 × 128 × 4096 × 2 bytes
+= 536,870,912 bytes
+= 512 MiB / sequence
+```
+
+这只是教学估算。真实占用还取决于引擎 Block Size、滑动窗口、KV dtype、对齐、Prefix Cache 和运行时保留空间。
+
+## 对延迟和吞吐的影响
+
+| 变化 | 直接影响 | 常见观测 |
+| --- | --- | --- |
+| 上下文增长 | KV 读写量增加 | Decode 变慢、TPOT 上升 |
+| 并发增长 | 驻留 KV 增加 | KV 使用率上升、Waiting 增加 |
+| Prefix 命中 | Prefill 计算减少 | TTFT 可能下降 |
+| 发生抢占 | 缓存被回收或重建 | 尾延迟与 Preemption 上升 |
+
+<Misconception correction="Token Budget 是 Gateway 的资源估算与准入工具；KV Cache 是引擎实际持有的模型状态。两者需要相关，但不能假装精确等价。">
+  Token Budget 就是对 KV Block 的精确模拟。
+</Misconception>
+
+## 应该看哪些指标
+
+- KV Cache Usage：当前缓存容量压力；
+- Running / Waiting：调度器是否已经形成排队；
+- Preemption：资源不足是否正在打断请求；
+- P99 TTFT：长 Prompt 或等待是否影响首 token；
+- TPOT / ITL：Decode 的持续生成速度。
+
+`gpu_cache_usage_perc` 之类的指标名会随引擎版本变化，因此使用前必须核对当前版本的指标端点，而不是只复制旧 Dashboard。
+
+## 如何用实验验证
+
+固定模型、引擎版本和请求速率，逐步增加上下文长度与并发，记录：
+
+1. 理论 KV 占用；
+2. 引擎实际 KV 使用率；
+3. Waiting、Preemption、TTFT 与 TPOT；
+4. 首次偏离线性估算的位置。
+
+首个实验设计见 [[Token Budget 对照实验|EXP-001]]。它不会把预算当成 KV Block，而是观察预算策略能否更早暴露容量风险。
+
+## 与其他概念的关系
+
+- [[Prefill]] 建立初始 KV Cache；
+- [[Decode]] 每一步读取历史 KV，并为新 token 追加状态；
+- [[Token Budget]] 在 Gateway 层估算请求可能占用的 token 额度；
+- Prefix Cache 复用共同前缀，但命中并不等于所有请求都能免费生成。
+
+## 验收问题
+
+1. 为什么 GQA 模型的 KV Cache 通常小于相同 Hidden Size 的 MHA 模型？
+2. 为什么理论 KV 公式不能直接替代引擎的实际显存指标？
+3. Token Budget 为什么不应该模拟 KV Block？
+
+## 参考资料
+
+- [Hugging Face Transformers：KV Cache strategies](https://huggingface.co/docs/transformers/kv_cache)
+- [vLLM 文档](https://docs.vllm.ai/)
+
+<VersionBadge value="版本未冻结 · 等待 vLLM 基线实验" />

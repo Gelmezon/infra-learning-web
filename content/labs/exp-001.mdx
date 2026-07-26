@@ -1,0 +1,126 @@
+---
+id: EXP-001
+type: experiment
+title: Token Budget 对照实验
+slug: /labs/exp-001
+summary: 在相同 Workload 下比较三种 Token Reservation 策略对 Goodput、拒绝率、尾延迟和 KV 压力的影响。
+status: PLANNED
+created_at: "2026-07-26"
+updated_at: "2026-07-26"
+verified_at: null
+engine_version: null
+request_path_node: Admission / Queue / Engine
+tags:
+  - EXP-001
+  - WL-006
+  - Token Budget
+  - Goodput
+aliases:
+  - budget comparison
+related:
+  - KB-SRV-003
+  - KB-FND-001
+  - PRJ-001
+---
+
+<Callout type="warning" title="PLANNED · 尚未执行">
+  当前没有 GPU、模型、Gateway Commit 或原始数据。本页只冻结实验设计；结果、图表和结论保持为空。
+</Callout>
+
+## 假设
+
+相比 Prompt Only 和 Prompt + max_tokens，Capped Reservation 能在不过度牺牲接受率的前提下减少容量低估，并提高满足 TTFT SLO 的 Goodput。
+
+该假设尚未获得数据支持。
+
+## 环境
+
+| 字段 | 当前值 |
+| --- | --- |
+| GPU | 待提供 |
+| Driver / CUDA | 待提供 |
+| Engine / Version | 待提供 |
+| Model / Revision | 待提供 |
+| Gateway Commit | 待提供 |
+| Website Commit | 首次发布后冻结 |
+
+## Workload
+
+采用 `WL-006 · Mixed Traffic` 的设计方向：
+
+- Prompt Length：短、中、长混合分布；
+- Output Length：不同租户使用不同分布；
+- Arrival Pattern：Poisson + 短时 Burst；
+- Duration：包含 Warm-up、稳定段和压力段；
+- Random Seed：执行前固定；
+- Client Read Speed：固定并记录，避免回压污染。
+
+## 对照组
+
+1. Prompt Only；
+2. Prompt + max_tokens；
+3. Capped Reservation。
+
+除预算策略外，模型、引擎配置、请求序列、并发上限、后端实例和客户端读取方式必须保持一致。
+
+## 指标
+
+- Goodput；
+- Accept / Reject Rate；
+- P99 E2E TTFT；
+- P99 Queue Time；
+- KV Cache Usage；
+- Preemption Rate；
+- Reservation Error；
+- 实际 Output Tokens。
+
+<Formula caption="SLO 阈值必须在运行前冻结，不能看完结果再调整。">
+  Goodput = count(completed requests within SLO) / experiment_duration
+</Formula>
+
+## 操作步骤
+
+1. 冻结配置、版本、Workload 与 SLO；
+2. 预热模型与引擎；
+3. 用同一随机种子分别运行三种策略；
+4. 每组至少重复三次，保留全部原始数据；
+5. 对比中心趋势、尾部和失败样本；
+6. 记录被数据推翻的认知；
+7. 更新 [[Token Budget]] 与项目 ADR。
+
+## 原始数据
+
+**待执行。** 当前没有 CSV、JSON、Notebook 或 Benchmark 配置，因此网站不展示下载按钮。
+
+## 实际结果
+
+**待验证。**
+
+## 结论
+
+**尚不能下结论。**
+
+## 失效条件
+
+出现以下任一情况时，将实验标记为 `INVALID` 而不是强行解释：
+
+- 三组请求序列不一致；
+- 引擎配置或模型版本漂移；
+- 没有区分 Queue Time 与 Backend TTFT；
+- Metrics 中断但被当作零；
+- 客户端读取速度不一致；
+- 原始数据或配置丢失。
+
+## 关联工程边界
+
+- [[Token Budget]] 定义 Gateway 侧预算；
+- [[KV Cache]] 提供引擎资源压力解释；
+- [[LLM Gateway 请求与控制边界|PRJ-001]] 说明快路径与慢路径如何交换状态。
+
+## 验收问题
+
+1. 为什么接受率最高的策略不一定 Goodput 最高？
+2. 如何衡量“过度预留”和“低估风险”？
+3. 哪些环境漂移会让三组结果失去可比性？
+
+<VersionBadge value="环境未冻结 · 数据未生成" />

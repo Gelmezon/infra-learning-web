@@ -1,0 +1,462 @@
+[
+  {
+    "id": "EXP-001",
+    "bodyText": "当前没有 GPU、模型、Gateway Commit 或原始数据。本页只冻结实验设计；结果、图表和结论保持为空。 假设 相比 Prompt Only 和 Prompt + max tokens，Capped Reservation 能在不过度牺牲接受率的前提下减少容量低估，并提高满足 TTFT SLO 的 Goodput。 该假设尚未获得数据支持。 环境 字段 当前值 --- --- GPU 待提供 Driver / CUDA 待提供 Engine / Version 待提供 Model / Revision 待提供 Gateway Commit 待提供 Website Commit 首次发布后冻结 Workload 采用 WL-006 · Mixed Traffic 的设计方向： - Prompt Length：短、中、长混合分布； - Output Length：不同租户使用不同分布； - Arrival Pattern：Poisson + 短时 Burst； - Duration：包含 Warm-up、稳定段和压力段； - Random Seed：执行前固定； - Client Read Speed：固定并记录，避免回压污染。 对照组 1. Prompt Only； 2. Prompt + max tokens； 3. Capped Reservation。 除预算策略外，模型、引擎配置、请求序列、并发上限、后端实例和客户端读取方式必须保持一致。 指标 - Goodput； - Accept / Reject Rate； - P99 E2E TTFT； - P99 Queue Time； - KV Cache Usage； - Preemption Rate； - Reservation Error； - 实际 Output Tokens。 Goodput = count(completed requests within SLO) / experiment duration 操作步骤 1. 冻结配置、版本、Workload 与 SLO； 2. 预热模型与引擎； 3. 用同一随机种子分别运行三种策略； 4. 每组至少重复三次，保留全部原始数据； 5. 对比中心趋势、尾部和失败样本； 6. 记录被数据推翻的认知； 7. 更新 Token Budget 与项目 ADR。 原始数据 待执行。 当前没有 CSV、JSON、Notebook 或 Benchmark 配置，因此网站不展示下载按钮。 实际结果 待验证。 结论 尚不能下结论。 失效条件 出现以下任一情况时，将实验标记为 INVALID 而不是强行解释： - 三组请求序列不一致； - 引擎配置或模型版本漂移； - 没有区分 Queue Time 与 Backend TTFT； - Metrics 中断但被当作零； - 客户端读取速度不一致； - 原始数据或配置丢失。 关联工程边界 - Token Budget 定义 Gateway 侧预算； - KV Cache 提供引擎资源压力解释； - LLM Gateway 请求与控制边界 说明快路径与慢路径如何交换状态。 验收问题 1. 为什么接受率最高的策略不一定 Goodput 最高？ 2. 如何衡量“过度预留”和“低估风险”？ 3. 哪些环境漂移会让三组结果失去可比性？",
+    "toc": [
+      {
+        "id": "假设",
+        "label": "假设",
+        "level": 2
+      },
+      {
+        "id": "环境",
+        "label": "环境",
+        "level": 2
+      },
+      {
+        "id": "workload",
+        "label": "Workload",
+        "level": 2
+      },
+      {
+        "id": "对照组",
+        "label": "对照组",
+        "level": 2
+      },
+      {
+        "id": "指标",
+        "label": "指标",
+        "level": 2
+      },
+      {
+        "id": "操作步骤",
+        "label": "操作步骤",
+        "level": 2
+      },
+      {
+        "id": "原始数据",
+        "label": "原始数据",
+        "level": 2
+      },
+      {
+        "id": "实际结果",
+        "label": "实际结果",
+        "level": 2
+      },
+      {
+        "id": "结论",
+        "label": "结论",
+        "level": 2
+      },
+      {
+        "id": "失效条件",
+        "label": "失效条件",
+        "level": 2
+      },
+      {
+        "id": "关联工程边界",
+        "label": "关联工程边界",
+        "level": 2
+      },
+      {
+        "id": "验收问题",
+        "label": "验收问题",
+        "level": 2
+      }
+    ],
+    "wikiTargets": [
+      "Token Budget",
+      "Token Budget",
+      "KV Cache",
+      "PRJ-001"
+    ]
+  },
+  {
+    "id": "KB-FND-001",
+    "bodyText": "一句话解释 KV Cache 保存 Attention 已经计算过的 Key 和 Value；生成下一个 token 时，只需要计算新位置并读取历史缓存，而不用重算整段前缀。 它位于引擎调度器与 GPU 显存之间：调度器决定哪些请求拥有 KV Block，GPU 在 Prefill 时写入、在 Decode 时持续读取并追加。 它解决什么问题 自回归生成每一步都依赖之前的 token。没有缓存时，第 t 步需要重新计算前 t-1 个位置的 K/V；有缓存后，历史位置可直接复用。 这减少重复计算，但把问题转化为状态管理： - 序列越长，单请求缓存越大； - 并发越高，同时驻留的缓存越多； - 显存接近上限时，引擎可能排队、抢占、重计算或拒绝新请求； - Block 分配会引入内部碎片，理论公式不是实际占用的全部。 显存如何估算 对标准 Attention 结构，忽略对齐、Block 与运行时开销时： KV bytes = 2 × layers × kv heads × head dim × cached tokens × dtype bytes 假设模型有 32 层、8 个 KV Heads、Head Dimension 为 128，单序列缓存 4096 个 token，KV 使用 BF16： 这只是教学估算。真实占用还取决于引擎 Block Size、滑动窗口、KV dtype、对齐、Prefix Cache 和运行时保留空间。 对延迟和吞吐的影响 变化 直接影响 常见观测 --- --- --- 上下文增长 KV 读写量增加 Decode 变慢、TPOT 上升 并发增长 驻留 KV 增加 KV 使用率上升、Waiting 增加 Prefix 命中 Prefill 计算减少 TTFT 可能下降 发生抢占 缓存被回收或重建 尾延迟与 Preemption 上升 Token Budget 就是对 KV Block 的精确模拟。 应该看哪些指标 - KV Cache Usage：当前缓存容量压力； - Running / Waiting：调度器是否已经形成排队； - Preemption：资源不足是否正在打断请求； - P99 TTFT：长 Prompt 或等待是否影响首 token； - TPOT / ITL：Decode 的持续生成速度。 gpu cache usage perc 之类的指标名会随引擎版本变化，因此使用前必须核对当前版本的指标端点，而不是只复制旧 Dashboard。 如何用实验验证 固定模型、引擎版本和请求速率，逐步增加上下文长度与并发，记录： 1. 理论 KV 占用； 2. 引擎实际 KV 使用率； 3. Waiting、Preemption、TTFT 与 TPOT； 4. 首次偏离线性估算的位置。 首个实验设计见 Token Budget 对照实验。它不会把预算当成 KV Block，而是观察预算策略能否更早暴露容量风险。 与其他概念的关系 - Prefill 建立初始 KV Cache； - Decode 每一步读取历史 KV，并为新 token 追加状态； - Token Budget 在 Gateway 层估算请求可能占用的 token 额度； - Prefix Cache 复用共同前缀，但命中并不等于所有请求都能免费生成。 验收问题 1. 为什么 GQA 模型的 KV Cache 通常小于相同 Hidden Size 的 MHA 模型？ 2. 为什么理论 KV 公式不能直接替代引擎的实际显存指标？ 3. Token Budget 为什么不应该模拟 KV Block？ 参考资料 - Hugging Face Transformers：KV Cache strategies - vLLM 文档",
+    "toc": [
+      {
+        "id": "一句话解释",
+        "label": "一句话解释",
+        "level": 2
+      },
+      {
+        "id": "它解决什么问题",
+        "label": "它解决什么问题",
+        "level": 2
+      },
+      {
+        "id": "显存如何估算",
+        "label": "显存如何估算",
+        "level": 2
+      },
+      {
+        "id": "对延迟和吞吐的影响",
+        "label": "对延迟和吞吐的影响",
+        "level": 2
+      },
+      {
+        "id": "应该看哪些指标",
+        "label": "应该看哪些指标",
+        "level": 2
+      },
+      {
+        "id": "如何用实验验证",
+        "label": "如何用实验验证",
+        "level": 2
+      },
+      {
+        "id": "与其他概念的关系",
+        "label": "与其他概念的关系",
+        "level": 2
+      },
+      {
+        "id": "验收问题",
+        "label": "验收问题",
+        "level": 2
+      },
+      {
+        "id": "参考资料",
+        "label": "参考资料",
+        "level": 2
+      }
+    ],
+    "wikiTargets": [
+      "EXP-001",
+      "Prefill",
+      "Decode",
+      "Token Budget"
+    ]
+  },
+  {
+    "id": "KB-FND-002",
+    "bodyText": "一句话解释 Prefill 是模型一次性处理输入序列、为每层生成初始 KV Cache 的阶段；它发生在第一个输出 token 之前。 请求经过了什么 1. Gateway 完成准入与路由； 2. Tokenizer 得到 Prompt Tokens； 3. 引擎调度器把 Prompt 放入批次； 4. GPU 并行处理多个输入位置； 5. 每层写入对应的 K/V； 6. 最后位置产生 logits，采样得到首个输出 token。 因此，端到端 TTFT 不等于 Prefill 时间： E2E TTFT = Gateway 前处理 + Queue + Backend 连接 + Prefill + 首事件解析 + Client Flush 资源特征 Prefill 能在序列维度并行，通常比单步 Decode 更容易利用 GPU 计算能力；但“Prefill 一定 Compute-bound”不是普适结论。模型结构、序列长度、批量、量化方式和硬件都会改变瓶颈。 长 Prompt 带来两类成本： - 当前请求需要更多 Attention 与 MLP 计算； - 后续 Decode 需要读取更大的 KV Cache。 把长 Prompt 拆成多个调度块，可以避免一个 Prefill 长时间占满批次，但会增加调度复杂度，并改变 Prefill 与 Decode 的交错方式。 关键指标 指标 回答的问题 --- --- Prompt Tokens 进入模型的输入规模是多少？ Queue Time 慢发生在执行前还是执行中？ Backend TTFT 引擎从接收请求到首个输出花了多久？ E2E TTFT 用户真正等待了多久？ KV Cache Usage Prefill 后留下了多少持续状态压力？ Prefill 完成后，服务器发出的第一个 SSE event 就一定等于第一个 token。 一个验证实验 固定输出长度与并发，只改变 Prompt 长度，例如 128、1K、4K： - 对比 Backend TTFT 与 E2E TTFT； - 记录 Queue Time，避免把排队误算成模型计算； - 记录 Prefill Throughput； - 观察 KV 使用率在首 token 后的变化。 实验应先热身并固定 Chat Template，否则 Token 数与内核选择变化会污染结论。 与其他概念的关系 - KV Cache 是 Prefill 留给后续步骤的状态； - Decode 消费这些状态并逐步扩展序列； - SSE 负责把首个可用输出传给客户端，但不定义模型内部何时完成 Prefill。 验收问题 1. 为什么 E2E TTFT 与 Backend TTFT 必须分开？ 2. 为什么只增加 Prompt 长度时，TPOT 也可能变化？ 3. Chunked Prefill 试图缓解哪类调度问题？ 参考资料 - vLLM 文档 - Hugging Face Transformers：KV Cache strategies",
+    "toc": [
+      {
+        "id": "一句话解释",
+        "label": "一句话解释",
+        "level": 2
+      },
+      {
+        "id": "请求经过了什么",
+        "label": "请求经过了什么",
+        "level": 2
+      },
+      {
+        "id": "资源特征",
+        "label": "资源特征",
+        "level": 2
+      },
+      {
+        "id": "关键指标",
+        "label": "关键指标",
+        "level": 2
+      },
+      {
+        "id": "一个验证实验",
+        "label": "一个验证实验",
+        "level": 2
+      },
+      {
+        "id": "与其他概念的关系",
+        "label": "与其他概念的关系",
+        "level": 2
+      },
+      {
+        "id": "验收问题",
+        "label": "验收问题",
+        "level": 2
+      },
+      {
+        "id": "参考资料",
+        "label": "参考资料",
+        "level": 2
+      }
+    ],
+    "wikiTargets": [
+      "Decode",
+      "KV Cache",
+      "KV Cache",
+      "Decode",
+      "SSE"
+    ]
+  },
+  {
+    "id": "KB-FND-003",
+    "bodyText": "一句话解释 Decode 在已有上下文上一次生成一个新 token：读取历史 KV、计算当前位置、采样结果，再把新 K/V 追加到缓存。 单步数据流 每一个 Decode Step 都经历： 一个请求必须串行等待自己的上一步，但引擎可以把多个请求的当前 step 合并，形成 Continuous Batching。 为什么它常受带宽影响 单个 Decode Step 的新计算量相对有限，却要读取模型权重和不断增长的 KV Cache。很多常见配置因此表现出 Memory-bandwidth-bound 倾向。 这仍然是需要测量的判断，不是定义。批量、量化、MoE、投机解码、硬件拓扑和内核都会改变算术强度。 streaming duration ≈ output tokens × TPOT 上式只用于直觉：首 token、最后一次 flush、网络缓冲和采样开销会让端到端时间不完全等于简单乘积。 关键指标 - TPOT：首 token 后平均每个输出 token 的时间； - ITL：相邻输出之间的时间分布，更容易暴露抖动； - Output Tokens：生成工作量； - Running / Waiting：批次是否饱和； - KV Cache Usage：上下文增长带来的状态压力； - Preemption：请求是否因资源不足被打断。 症状 可能方向 还需排除 --- --- --- TTFT 正常、TPOT 上升 Decode 侧压力 慢客户端、Flush ITL 偶发尖峰 调度或抢占 GC、网络抖动 并发增加但吞吐不涨 带宽或调度饱和 Workload 改变 Continuous Batching 是把固定一组请求从头到尾锁在同一个批次。 如何验证瓶颈 使用相同 Prompt 分布，分别改变输出长度与并发： 1. 短输出用于观察调度开销； 2. 长输出放大 Decode 阶段； 3. 记录 TPOT、ITL、吞吐、KV 使用率和抢占； 4. 用 GPU 指标确认是计算、带宽还是利用率问题。 必须同时记录客户端读取速度；否则慢消费者造成的背压可能被误判为模型 Decode 变慢。 与其他概念的关系 - Prefill 产生 Decode 的初始上下文； - KV Cache 随每个输出 token 增长； - SSE 把 Decode 结果包装成协议事件并向客户端 flush； - Cancellation 决定客户端放弃后，Decode 能多快真正停止。 验收问题 1. 为什么单请求 Decode 不能在 token 维度并行？ 2. TPOT 与 ITL 各自更适合发现什么问题？ 3. 如何避免把慢客户端误判为 GPU 生成变慢？ 参考资料 - vLLM 文档 - Hugging Face Transformers：KV Cache strategies",
+    "toc": [
+      {
+        "id": "一句话解释",
+        "label": "一句话解释",
+        "level": 2
+      },
+      {
+        "id": "单步数据流",
+        "label": "单步数据流",
+        "level": 2
+      },
+      {
+        "id": "为什么它常受带宽影响",
+        "label": "为什么它常受带宽影响",
+        "level": 2
+      },
+      {
+        "id": "关键指标",
+        "label": "关键指标",
+        "level": 2
+      },
+      {
+        "id": "如何验证瓶颈",
+        "label": "如何验证瓶颈",
+        "level": 2
+      },
+      {
+        "id": "与其他概念的关系",
+        "label": "与其他概念的关系",
+        "level": 2
+      },
+      {
+        "id": "验收问题",
+        "label": "验收问题",
+        "level": 2
+      },
+      {
+        "id": "参考资料",
+        "label": "参考资料",
+        "level": 2
+      }
+    ],
+    "wikiTargets": [
+      "Prefill",
+      "KV Cache",
+      "SSE",
+      "Cancellation"
+    ]
+  },
+  {
+    "id": "KB-SRV-001",
+    "bodyText": "一句话解释 SSE 是基于 text/event-stream 的事件 framing；OpenAI 风格流式接口通常把 JSON 增量放进 data: 字段，但协议事件与模型 token 并不是一一对应。 TCP chunk ≠ SSE event ≠ JSON object ≠ token。任何把一次网络读取直接当成一个 token 的实现都会在拆包、合包或工具调用增量时出错。 SSE framing 一个事件由若干字段行组成，并以空行结束： 连续多个 data: 行属于同一个事件。网络层可以把一行拆成多个 chunk，也可以在一个 chunk 中携带多个完整事件。 DONE 是常见 API 约定，不是 SSE 规范本身。客户端需要同时处理： - 空 delta ； - role 增量； - content 增量； - tool call 的分片参数； - finish reason； - 结束标记与连接异常； - 非 2xx 的普通 JSON 错误响应。 正确的解析边界 不能对每个网络 chunk 直接执行 JSON.parse 。UTF-8 字符、SSE 行和 JSON 对象都可能跨 chunk。 TTFT 应该在哪里打点 至少区分： 时间点 含义 --- --- backend.first event Gateway 从后端解析到首个完整事件 gateway.client.first flush Gateway 首次向客户端成功 flush client.first content 客户端观察到首段可展示内容 首个事件可能只有角色或元数据，因此 first event 不一定等于 first content 。 慢客户端与回压 如果客户端读取速度低于后端生成速度，Gateway 的发送缓冲会积累。实现必须： 1. 不无限缓存增量； 2. 把下游取消传播给上游； 3. 为 Idle Timeout 与 End-to-End Deadline 定义不同语义； 4. 在日志中区分后端慢和客户端慢。 这条资源回收链路见 Cancellation。 每个 data: 事件必然对应一个模型 token。 一个最小状态机 结束原因必须进入结构化日志；只记录“连接关闭”无法区分正常完成、取消和协议错误。 与模型执行的关系 - Prefill 决定首个模型结果何时可用； - Decode 产生后续增量； - SSE 决定这些增量如何被 framing、解析和 flush； - Cancellation 决定流断开后计算是否真正停止。 验收问题 1. 为什么一次 read() 不能直接对应一次 JSON.parse() ？ 2. backend.first event 与 client.first content 为什么可能不同？ 3. 慢客户端如何反向浪费 GPU 资源？ 参考资料 - WHATWG HTML：Server-sent events - MDN：Using server-sent events",
+    "toc": [
+      {
+        "id": "一句话解释",
+        "label": "一句话解释",
+        "level": 2
+      },
+      {
+        "id": "sse-framing",
+        "label": "SSE framing",
+        "level": 2
+      },
+      {
+        "id": "正确的解析边界",
+        "label": "正确的解析边界",
+        "level": 2
+      },
+      {
+        "id": "ttft-应该在哪里打点",
+        "label": "TTFT 应该在哪里打点",
+        "level": 2
+      },
+      {
+        "id": "慢客户端与回压",
+        "label": "慢客户端与回压",
+        "level": 2
+      },
+      {
+        "id": "一个最小状态机",
+        "label": "一个最小状态机",
+        "level": 2
+      },
+      {
+        "id": "与模型执行的关系",
+        "label": "与模型执行的关系",
+        "level": 2
+      },
+      {
+        "id": "验收问题",
+        "label": "验收问题",
+        "level": 2
+      },
+      {
+        "id": "参考资料",
+        "label": "参考资料",
+        "level": 2
+      }
+    ],
+    "wikiTargets": [
+      "Cancellation",
+      "Prefill",
+      "Decode",
+      "Cancellation"
+    ]
+  },
+  {
+    "id": "KB-SRV-002",
+    "bodyText": "一句话解释 Cancellation 不是“客户端连接断了”这一瞬间，而是一个信号从客户端、Gateway、HTTP 客户端传到推理后端，并最终让调度器停止工作的完整链路。 为什么必须端到端 如果 Gateway 只停止向客户端写数据，却不取消上游请求： - 后端继续 Decode； - KV Cache 继续占用； - 输出 token 继续产生费用与调度压力； - 其他请求可能排队或被抢占； - Gateway 看到的连接已结束，GPU 却仍在做无效工作。 cancellation lag = backend stop at − client cancel observed at 取消链路 每一跳都可能吞掉信号。代码评审不能只验证 Controller 收到了异常，还要验证底层客户端和后端协议是否支持真正中止。 取消、超时和 Deadline 机制 触发来源 典型目的 --- --- --- Client Cancellation 用户或客户端断开 停止已不需要的工作 Connection Timeout 尚未建立连接 限制连接阶段等待 First Response Timeout 长时间没有首响应 保护 TTFT Idle Timeout 流中长时间无数据 发现挂起连接 Queue Timeout 执行前等待过久 避免过期请求进入 GPU E2E Deadline 整个请求预算耗尽 统一端到端上限 Deadline 应沿链路传递“剩余时间”，而不是每一层重新给一个完整超时。 必须记录什么 - request id 与 trace id ； - 取消来源； - Gateway 观察取消的时间； - 后端请求是否成功中止； - Cancellation Lag； - 已生成但未交付的 token； - 释放前后的 in-flight 与 KV 压力。 正常完成、Deadline 和客户端取消可能同时发生。终态必须幂等，避免重复释放、重复计费或把正常完成记录成错误。 客户端断开后，框架会自动保证 GPU 立即停止。 故障实验 构造长输出请求，在不同时间点主动断开客户端： 1. 首 token 前取消； 2. 流式输出中取消； 3. Gateway 队列中取消； 4. 后端已经接近完成时取消。 记录取消延迟、输出 token、引擎 Running/Waiting 和 KV 使用率，验证是否存在“连接已关、GPU 仍生成”。 与其他概念的关系 - SSE 与 OpenAI Streaming 提供下游断开与回压信号； - Decode 是取消后最需要尽快停止的持续工作； - KV Cache 是取消成功后应被释放的关键资源； - Token Budget 的预留额度应在请求终止后退款，但退款不能早于资源状态确认。 验收问题 1. 为什么 socket close 不是 Cancellation 的终点？ 2. Queue Timeout 与 E2E Deadline 有什么区别？ 3. 如何验证后端真的停止，而不是只停止了响应写入？ 参考资料 - WHATWG Streams Standard - vLLM 文档",
+    "toc": [
+      {
+        "id": "一句话解释",
+        "label": "一句话解释",
+        "level": 2
+      },
+      {
+        "id": "为什么必须端到端",
+        "label": "为什么必须端到端",
+        "level": 2
+      },
+      {
+        "id": "取消链路",
+        "label": "取消链路",
+        "level": 2
+      },
+      {
+        "id": "取消超时和-deadline",
+        "label": "取消、超时和 Deadline",
+        "level": 2
+      },
+      {
+        "id": "必须记录什么",
+        "label": "必须记录什么",
+        "level": 2
+      },
+      {
+        "id": "故障实验",
+        "label": "故障实验",
+        "level": 2
+      },
+      {
+        "id": "与其他概念的关系",
+        "label": "与其他概念的关系",
+        "level": 2
+      },
+      {
+        "id": "验收问题",
+        "label": "验收问题",
+        "level": 2
+      },
+      {
+        "id": "参考资料",
+        "label": "参考资料",
+        "level": 2
+      }
+    ],
+    "wikiTargets": [
+      "Decode",
+      "KV Cache",
+      "KB-SRV-001",
+      "Decode",
+      "KV Cache"
+    ]
+  },
+  {
+    "id": "KB-SRV-003",
+    "bodyText": "本页定义边界与实验方法，尚未接入 llm-gateway，也没有真实拒绝率、Goodput 或 P99 数据。 一句话解释 Token Budget 在请求进入后端前预留一笔估算额度，用来限制系统同时承诺的最大 token 工作量，并在完成或取消时归还。 为什么不只看请求数 两个请求可能有相同的 in-flight 权重，却有完全不同的资源风险： 只限制请求数会让长请求轻易穿透保护。预算提供一个比“一个请求算一份”更有信息量的 Gateway 侧近似。 候选策略 策略 预留方式 优点 主要风险 --- --- --- --- Prompt Only prompt tokens 简单、不过度预留输出 严重低估长输出 Prompt + max tokens 两者相加 保守、容易解释 客户端 max tokens 可能虚高 Capped Reservation prompt + min(max, cap) 控制极端声明 cap 需要实验校准 Historical P90 prompt + 历史输出 P90 贴近实际分布 冷启动、漂移与租户差异 reserved = prompt tokens + min(requested max tokens, output cap) 与 KV Cache 的边界 KV Cache 是引擎根据模型结构、序列状态和 Block 管理实际持有的显存资源。Token Budget 是 Gateway 对未来工作量的预测。 它们不等价，因为： - Prompt 可能命中 Prefix Cache； - 输出长度未知； - 不同模型的 KV 结构不同； - Block Size 与碎片由引擎决定； - 抢占、Chunked Prefill 和调度策略会改变实际驻留。 预算可以与 KV 使用率共同进入控制逻辑，但不能伪装成精确 Block 计数器。 快路径接口 准入决策至少返回： 拒绝原因必须稳定，便于指标、日志和实验归因。缺失的 Tokenizer 信息不能静默变成零。 退款与异常 - 正常完成：按实际使用量结算并归还差额； - 客户端取消：等待取消传播后归还； - 后端失败：幂等释放预留； - Metrics Stale：进入保守模式，而不是假设压力为零； - 请求排队超时：在进入 GPU 前释放预算。 预留越多越安全，因此 Prompt + max tokens 永远最好。 验证计划 Token Budget 对照实验 将固定模型、引擎配置和 Workload，比较 Prompt Only、Prompt + max tokens 与 Capped Reservation： - 接受率与拒绝率； - Goodput； - P99 TTFT 与 Queue Time； - KV Cache Usage 与 Preemption； - 过度预留与低估比例。 与项目架构的关系 预算属于 Control Plane 快路径：它依赖 Tokenizer 估算与 Backend Snapshot，但不进入模型执行。完整边界见 LLM Gateway 请求与控制边界。 验收问题 1. 为什么 Token Budget 不能精确等价于 KV Cache？ 2. Prompt + max tokens 为什么可能降低 Goodput？ 3. Metrics 缺失时，为什么不能把可用预算当成全部容量？",
+    "toc": [
+      {
+        "id": "一句话解释",
+        "label": "一句话解释",
+        "level": 2
+      },
+      {
+        "id": "为什么不只看请求数",
+        "label": "为什么不只看请求数",
+        "level": 2
+      },
+      {
+        "id": "候选策略",
+        "label": "候选策略",
+        "level": 2
+      },
+      {
+        "id": "与-kv-cache-的边界",
+        "label": "与 KV Cache 的边界",
+        "level": 2
+      },
+      {
+        "id": "快路径接口",
+        "label": "快路径接口",
+        "level": 2
+      },
+      {
+        "id": "退款与异常",
+        "label": "退款与异常",
+        "level": 2
+      },
+      {
+        "id": "验证计划",
+        "label": "验证计划",
+        "level": 2
+      },
+      {
+        "id": "与项目架构的关系",
+        "label": "与项目架构的关系",
+        "level": 2
+      },
+      {
+        "id": "验收问题",
+        "label": "验收问题",
+        "level": 2
+      }
+    ],
+    "wikiTargets": [
+      "KV Cache",
+      "EXP-001",
+      "PRJ-001"
+    ]
+  },
+  {
+    "id": "PRJ-001",
+    "bodyText": "当前工作区没有 llm-gateway 仓库。本页展示目标架构与验收边界，不代表模块已经上线。 系统总图 G Gateway G -- A Admission A -- Q Bounded Queue Q -- R Router R -- V vLLM / Ollama V -- S Scheduler S -- K KV Cache K -- GPU GPU V -. Metrics .- O Backend Snapshot O -. EWMA / State .- A O -. Health / Load .- R description=\"文字摘要：客户端请求经过 Gateway 的准入、有界队列与路由进入推理引擎；引擎调度器管理 KV Cache 并提交 GPU。后端指标形成 Snapshot，通过慢路径反馈到准入和路由。\" / 快路径 快路径直接影响单个请求： 它必须有界、可解释，并给出稳定的 admission reason 与 route reason 。 慢路径 慢路径周期性读取后端指标，构建不可变的 Backend Snapshot： - 指标时间与 freshness； - Running / Waiting； - KV Cache Usage； - Preemption Rate； - TTFT SLO 状态； - Health 与当前控制状态。 快路径只读取最近一次有效 Snapshot，避免每个请求同步拉取指标。 指标过期时进入保守模式；缺失值不是零，也不能继续沿用无限期有效的旧容量判断。 Control Plane 与 Data Plane 层级 负责什么 不负责什么 --- --- --- Gateway / Control Plane 认证、配额、准入、队列、预算、路由、反馈控制 模拟模型内部 KV Block Engine / Data Plane 调度、Continuous Batching、KV 管理、抢占、执行 租户业务策略 GPU 计算、显存、带宽与通信 请求级公平策略 Token Budget 属于 Gateway 的预测；KV Cache 属于引擎的实际状态。两者通过观测和实验建立相关性，而不是共享一个虚构计数器。 流式与取消边界 SSE 与 OpenAI Streaming 负责 framing 和下游 flush；Cancellation 必须把客户端放弃传播到引擎调度器。只关闭下游连接会留下孤儿生成。 建议 Trace Span： 第一条证据链 当前纵向切片已经打通： 1. KV Cache：解释模型状态与显存压力； 2. Token Budget：提出 Gateway 侧估算策略； 3. Token Budget 对照实验：冻结验证方法； 4. 本页：说明策略应放在哪里，以及哪些边界不能跨越。 待接入内容 - llm-gateway 仓库与真实 Commit； - vLLM / Ollama 版本； - GPU 与驱动环境； - Prometheus 指标样例； - 基线 Benchmark 原始数据； - ADR 与故障演练。 在这些资料到位前，项目按钮只指向站内架构，不展示 GitHub 占位链接。 验收问题 1. 为什么请求快路径不应该同步拉取后端 Metrics？ 2. Metrics Stale 时，为什么需要保守模式？ 3. Control Plane 为什么不能精确模拟 KV Block？",
+    "toc": [
+      {
+        "id": "系统总图",
+        "label": "系统总图",
+        "level": 2
+      },
+      {
+        "id": "快路径",
+        "label": "快路径",
+        "level": 2
+      },
+      {
+        "id": "慢路径",
+        "label": "慢路径",
+        "level": 2
+      },
+      {
+        "id": "control-plane-与-data-plane",
+        "label": "Control Plane 与 Data Plane",
+        "level": 2
+      },
+      {
+        "id": "流式与取消边界",
+        "label": "流式与取消边界",
+        "level": 2
+      },
+      {
+        "id": "第一条证据链",
+        "label": "第一条证据链",
+        "level": 2
+      },
+      {
+        "id": "待接入内容",
+        "label": "待接入内容",
+        "level": 2
+      },
+      {
+        "id": "验收问题",
+        "label": "验收问题",
+        "level": 2
+      }
+    ],
+    "wikiTargets": [
+      "Token Budget",
+      "KV Cache",
+      "KB-SRV-001",
+      "Cancellation",
+      "KV Cache",
+      "Token Budget",
+      "EXP-001"
+    ]
+  }
+]

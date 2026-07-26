@@ -1,0 +1,133 @@
+---
+id: KB-SRV-001
+type: knowledge
+title: SSE 与 OpenAI Streaming
+slug: /serving/sse
+summary: 区分 TCP chunk、SSE event、JSON 增量和模型 token，并建立可正确拆包、结束与回压的流式协议边界。
+status: DRAFT
+created_at: "2026-07-26"
+updated_at: "2026-07-26"
+verified_at: null
+engine_version: null
+request_path_node: Client / Gateway
+tags:
+  - SSE
+  - Streaming
+  - OpenAI API
+  - TTFT
+aliases:
+  - SSE
+  - Server-Sent Events
+  - OpenAI Streaming
+related:
+  - KB-SRV-002
+  - KB-FND-002
+  - KB-FND-003
+---
+
+<LearningStatus value="UNDERSTOOD" />
+
+## 一句话解释
+
+SSE 是基于 `text/event-stream` 的事件 framing；OpenAI 风格流式接口通常把 JSON 增量放进 `data:` 字段，但协议事件与模型 token 并不是一一对应。
+
+<Callout type="warning" title="必须先记住">
+  TCP chunk ≠ SSE event ≠ JSON object ≠ token。任何把一次网络读取直接当成一个 token 的实现都会在拆包、合包或工具调用增量时出错。
+</Callout>
+
+## SSE framing
+
+一个事件由若干字段行组成，并以空行结束：
+
+```text
+event: message
+id: 42
+data: {"choices":[{"delta":{"content":"hello"}}]}
+
+```
+
+连续多个 `data:` 行属于同一个事件。网络层可以把一行拆成多个 chunk，也可以在一个 chunk 中携带多个完整事件。
+
+`[DONE]` 是常见 API 约定，不是 SSE 规范本身。客户端需要同时处理：
+
+- 空 `delta`；
+- role 增量；
+- content 增量；
+- tool call 的分片参数；
+- finish reason；
+- 结束标记与连接异常；
+- 非 2xx 的普通 JSON 错误响应。
+
+## 正确的解析边界
+
+```text
+bytes
+→ text decoder（保留跨 chunk 字节）
+→ line buffer
+→ SSE event assembler
+→ data field
+→ JSON parser
+→ domain delta
+```
+
+不能对每个网络 chunk 直接执行 `JSON.parse`。UTF-8 字符、SSE 行和 JSON 对象都可能跨 chunk。
+
+## TTFT 应该在哪里打点
+
+至少区分：
+
+| 时间点 | 含义 |
+| --- | --- |
+| backend.first_event | Gateway 从后端解析到首个完整事件 |
+| gateway.client.first_flush | Gateway 首次向客户端成功 flush |
+| client.first_content | 客户端观察到首段可展示内容 |
+
+首个事件可能只有角色或元数据，因此 `first_event` 不一定等于 `first_content`。
+
+## 慢客户端与回压
+
+如果客户端读取速度低于后端生成速度，Gateway 的发送缓冲会积累。实现必须：
+
+1. 不无限缓存增量；
+2. 把下游取消传播给上游；
+3. 为 Idle Timeout 与 End-to-End Deadline 定义不同语义；
+4. 在日志中区分后端慢和客户端慢。
+
+这条资源回收链路见 [[Cancellation]]。
+
+<Misconception correction="一次事件可以没有文本、包含多个字符或携带工具调用片段；Tokenizer 的 token 边界通常不会暴露在 SSE framing 中。">
+  每个 `data:` 事件必然对应一个模型 token。
+</Misconception>
+
+## 一个最小状态机
+
+```text
+CONNECTING
+  → STREAMING
+      → DONE_MARKER
+      → BACKEND_EOF
+      → CLIENT_CANCELLED
+      → PROTOCOL_ERROR
+```
+
+结束原因必须进入结构化日志；只记录“连接关闭”无法区分正常完成、取消和协议错误。
+
+## 与模型执行的关系
+
+- [[Prefill]] 决定首个模型结果何时可用；
+- [[Decode]] 产生后续增量；
+- SSE 决定这些增量如何被 framing、解析和 flush；
+- [[Cancellation]] 决定流断开后计算是否真正停止。
+
+## 验收问题
+
+1. 为什么一次 `read()` 不能直接对应一次 `JSON.parse()`？
+2. `backend.first_event` 与 `client.first_content` 为什么可能不同？
+3. 慢客户端如何反向浪费 GPU 资源？
+
+## 参考资料
+
+- [WHATWG HTML：Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html)
+- [MDN：Using server-sent events](https://developer.mozilla.org/docs/Web/API/Server-sent_events/Using_server-sent_events)
+
+<VersionBadge value="协议机制稳定 · OpenAI payload 仍需按目标 API 版本验证" />

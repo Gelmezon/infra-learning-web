@@ -1,0 +1,140 @@
+---
+id: PRJ-001
+type: project-report
+title: LLM Gateway 请求与控制边界
+slug: /project/architecture
+summary: 把请求快路径、反馈控制慢路径、推理引擎与 GPU 资源边界放在同一张可验证的系统图中。
+status: DRAFT
+created_at: "2026-07-26"
+updated_at: "2026-07-26"
+verified_at: null
+engine_version: null
+request_path_node: End-to-End
+tags:
+  - Architecture
+  - Control Plane
+  - Data Plane
+  - Gateway
+aliases:
+  - 系统架构
+  - gateway architecture
+related:
+  - KB-SRV-001
+  - KB-SRV-002
+  - KB-SRV-003
+  - EXP-001
+---
+
+<Callout type="warning" title="设计边界，而非已完成实现">
+  当前工作区没有 llm-gateway 仓库。本页展示目标架构与验收边界，不代表模块已经上线。
+</Callout>
+
+## 系统总图
+
+<Mermaid
+  chart={`flowchart LR
+    C[Client] --> G[Gateway]
+    G --> A[Admission]
+    A --> Q[Bounded Queue]
+    Q --> R[Router]
+    R --> V[vLLM / Ollama]
+    V --> S[Scheduler]
+    S --> K[KV Cache]
+    K --> GPU[GPU]
+    V -. Metrics .-> O[Backend Snapshot]
+    O -. EWMA / State .-> A
+    O -. Health / Load .-> R`}
+  description="文字摘要：客户端请求经过 Gateway 的准入、有界队列与路由进入推理引擎；引擎调度器管理 KV Cache 并提交 GPU。后端指标形成 Snapshot，通过慢路径反馈到准入和路由。"
+/>
+
+## 快路径
+
+快路径直接影响单个请求：
+
+```text
+receive
+→ authenticate
+→ estimate tokens
+→ admission
+→ bounded queue
+→ route
+→ backend stream
+→ client flush
+→ cancel or complete
+```
+
+它必须有界、可解释，并给出稳定的 `admission_reason` 与 `route_reason`。
+
+## 慢路径
+
+慢路径周期性读取后端指标，构建不可变的 Backend Snapshot：
+
+- 指标时间与 freshness；
+- Running / Waiting；
+- KV Cache Usage；
+- Preemption Rate；
+- TTFT SLO 状态；
+- Health 与当前控制状态。
+
+快路径只读取最近一次有效 Snapshot，避免每个请求同步拉取指标。
+
+<Callout type="tradeoff" title="Stale Metrics">
+  指标过期时进入保守模式；缺失值不是零，也不能继续沿用无限期有效的旧容量判断。
+</Callout>
+
+## Control Plane 与 Data Plane
+
+| 层级 | 负责什么 | 不负责什么 |
+| --- | --- | --- |
+| Gateway / Control Plane | 认证、配额、准入、队列、预算、路由、反馈控制 | 模拟模型内部 KV Block |
+| Engine / Data Plane | 调度、Continuous Batching、KV 管理、抢占、执行 | 租户业务策略 |
+| GPU | 计算、显存、带宽与通信 | 请求级公平策略 |
+
+[[Token Budget]] 属于 Gateway 的预测；[[KV Cache]] 属于引擎的实际状态。两者通过观测和实验建立相关性，而不是共享一个虚构计数器。
+
+## 流式与取消边界
+
+[[SSE 与 OpenAI Streaming|KB-SRV-001]] 负责 framing 和下游 flush；[[Cancellation]] 必须把客户端放弃传播到引擎调度器。只关闭下游连接会留下孤儿生成。
+
+建议 Trace Span：
+
+```text
+gateway.receive
+gateway.auth
+gateway.admission
+gateway.queue
+gateway.route
+gateway.backend.connect
+gateway.backend.first_event
+gateway.client.first_flush
+gateway.streaming
+gateway.cancel_or_complete
+```
+
+## 第一条证据链
+
+当前纵向切片已经打通：
+
+1. [[KV Cache]]：解释模型状态与显存压力；
+2. [[Token Budget]]：提出 Gateway 侧估算策略；
+3. [[Token Budget 对照实验|EXP-001]]：冻结验证方法；
+4. 本页：说明策略应放在哪里，以及哪些边界不能跨越。
+
+## 待接入内容
+
+- llm-gateway 仓库与真实 Commit；
+- vLLM / Ollama 版本；
+- GPU 与驱动环境；
+- Prometheus 指标样例；
+- 基线 Benchmark 原始数据；
+- ADR 与故障演练。
+
+在这些资料到位前，项目按钮只指向站内架构，不展示 GitHub 占位链接。
+
+## 验收问题
+
+1. 为什么请求快路径不应该同步拉取后端 Metrics？
+2. Metrics Stale 时，为什么需要保守模式？
+3. Control Plane 为什么不能精确模拟 KV Block？
+
+<VersionBadge value="目标架构 v0.1 · 实现状态待同步" />

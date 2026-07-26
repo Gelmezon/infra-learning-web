@@ -1,0 +1,123 @@
+---
+id: KB-SRV-003
+type: knowledge
+title: Token Budget
+slug: /serving/token-budget
+summary: 在 Gateway 准入阶段估算请求的 token 风险，限制并发资源承诺，但不假装精确模拟引擎的 KV Block。
+status: DRAFT
+created_at: "2026-07-26"
+updated_at: "2026-07-26"
+verified_at: null
+engine_version: null
+request_path_node: Admission / Gateway
+tags:
+  - Token Budget
+  - Admission Control
+  - Queue
+  - Control Plane
+aliases:
+  - token reservation
+  - 令牌预算
+related:
+  - KB-FND-001
+  - EXP-001
+  - PRJ-001
+---
+
+<LearningStatus value="READING" />
+
+<Callout type="warning" title="当前状态：设计草稿">
+  本页定义边界与实验方法，尚未接入 llm-gateway，也没有真实拒绝率、Goodput 或 P99 数据。
+</Callout>
+
+## 一句话解释
+
+Token Budget 在请求进入后端前预留一笔估算额度，用来限制系统同时承诺的最大 token 工作量，并在完成或取消时归还。
+
+## 为什么不只看请求数
+
+两个请求可能有相同的 in-flight 权重，却有完全不同的资源风险：
+
+```text
+A: prompt=128, max_tokens=64
+B: prompt=4096, max_tokens=2048
+```
+
+只限制请求数会让长请求轻易穿透保护。预算提供一个比“一个请求算一份”更有信息量的 Gateway 侧近似。
+
+## 候选策略
+
+| 策略 | 预留方式 | 优点 | 主要风险 |
+| --- | --- | --- | --- |
+| Prompt Only | prompt_tokens | 简单、不过度预留输出 | 严重低估长输出 |
+| Prompt + max_tokens | 两者相加 | 保守、容易解释 | 客户端 max_tokens 可能虚高 |
+| Capped Reservation | prompt + min(max, cap) | 控制极端声明 | cap 需要实验校准 |
+| Historical P90 | prompt + 历史输出 P90 | 贴近实际分布 | 冷启动、漂移与租户差异 |
+
+<Formula caption="第一版建议先比较策略，不把估算值解释为真实显存。">
+  reserved = prompt_tokens + min(requested_max_tokens, output_cap)
+</Formula>
+
+## 与 KV Cache 的边界
+
+[[KV Cache]] 是引擎根据模型结构、序列状态和 Block 管理实际持有的显存资源。Token Budget 是 Gateway 对未来工作量的预测。
+
+它们不等价，因为：
+
+- Prompt 可能命中 Prefix Cache；
+- 输出长度未知；
+- 不同模型的 KV 结构不同；
+- Block Size 与碎片由引擎决定；
+- 抢占、Chunked Prefill 和调度策略会改变实际驻留。
+
+预算可以与 KV 使用率共同进入控制逻辑，但不能伪装成精确 Block 计数器。
+
+## 快路径接口
+
+准入决策至少返回：
+
+```json
+{
+  "accepted": false,
+  "reason": "TOKEN_BUDGET_EXCEEDED",
+  "estimated_tokens": 6144,
+  "available_tokens": 4096,
+  "policy": "CAPPED_RESERVATION"
+}
+```
+
+拒绝原因必须稳定，便于指标、日志和实验归因。缺失的 Tokenizer 信息不能静默变成零。
+
+## 退款与异常
+
+- 正常完成：按实际使用量结算并归还差额；
+- 客户端取消：等待取消传播后归还；
+- 后端失败：幂等释放预留；
+- Metrics Stale：进入保守模式，而不是假设压力为零；
+- 请求排队超时：在进入 GPU 前释放预算。
+
+<Misconception correction="越保守会降低过载概率，却可能让可用容量闲置并降低 Goodput。预算策略必须用同一 Workload 做对照。">
+  预留越多越安全，因此 Prompt + max_tokens 永远最好。
+</Misconception>
+
+## 验证计划
+
+[[Token Budget 对照实验|EXP-001]] 将固定模型、引擎配置和 Workload，比较 Prompt Only、Prompt + max_tokens 与 Capped Reservation：
+
+- 接受率与拒绝率；
+- Goodput；
+- P99 TTFT 与 Queue Time；
+- KV Cache Usage 与 Preemption；
+- 过度预留与低估比例。
+
+## 与项目架构的关系
+
+预算属于 Control Plane 快路径：它依赖 Tokenizer 估算与 Backend Snapshot，但不进入模型执行。完整边界见 [[LLM Gateway 请求与控制边界|PRJ-001]]。
+
+## 验收问题
+
+1. 为什么 Token Budget 不能精确等价于 KV Cache？
+2. Prompt + max_tokens 为什么可能降低 Goodput？
+3. Metrics 缺失时，为什么不能把可用预算当成全部容量？
+
+<VersionBadge value="策略草稿 · 等待 EXP-001 与 llm-gateway 实现" />

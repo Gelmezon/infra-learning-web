@@ -1,0 +1,120 @@
+---
+id: KB-SRV-002
+type: knowledge
+title: Cancellation
+slug: /serving/cancellation
+summary: 把客户端放弃信号沿 Gateway 传播到推理后端，及时停止 Decode、释放 KV Cache，并记录取消延迟。
+status: DRAFT
+created_at: "2026-07-26"
+updated_at: "2026-07-26"
+verified_at: null
+engine_version: null
+request_path_node: Client / Gateway / Engine
+tags:
+  - Cancellation
+  - Deadline
+  - Streaming
+  - Reliability
+aliases:
+  - 取消传播
+  - client disconnect
+related:
+  - KB-SRV-001
+  - KB-FND-001
+  - KB-FND-003
+---
+
+<LearningStatus value="UNDERSTOOD" />
+
+## 一句话解释
+
+Cancellation 不是“客户端连接断了”这一瞬间，而是一个信号从客户端、Gateway、HTTP 客户端传到推理后端，并最终让调度器停止工作的完整链路。
+
+## 为什么必须端到端
+
+如果 Gateway 只停止向客户端写数据，却不取消上游请求：
+
+- 后端继续 [[Decode]]；
+- [[KV Cache]] 继续占用；
+- 输出 token 继续产生费用与调度压力；
+- 其他请求可能排队或被抢占；
+- Gateway 看到的连接已结束，GPU 却仍在做无效工作。
+
+<Formula caption="终点应是后端确认停止或资源释放，而不是客户端 socket close。">
+  cancellation_lag = backend_stop_at − client_cancel_observed_at
+</Formula>
+
+## 取消链路
+
+```text
+client disconnect / AbortSignal
+→ gateway detects cancellation
+→ reactive subscription or task is cancelled
+→ backend HTTP stream is aborted
+→ engine removes request from scheduler
+→ KV blocks are released
+```
+
+每一跳都可能吞掉信号。代码评审不能只验证 Controller 收到了异常，还要验证底层客户端和后端协议是否支持真正中止。
+
+## 取消、超时和 Deadline
+
+| 机制 | 触发来源 | 典型目的 |
+| --- | --- | --- |
+| Client Cancellation | 用户或客户端断开 | 停止已不需要的工作 |
+| Connection Timeout | 尚未建立连接 | 限制连接阶段等待 |
+| First Response Timeout | 长时间没有首响应 | 保护 TTFT |
+| Idle Timeout | 流中长时间无数据 | 发现挂起连接 |
+| Queue Timeout | 执行前等待过久 | 避免过期请求进入 GPU |
+| E2E Deadline | 整个请求预算耗尽 | 统一端到端上限 |
+
+Deadline 应沿链路传递“剩余时间”，而不是每一层重新给一个完整超时。
+
+## 必须记录什么
+
+- `request_id` 与 `trace_id`；
+- 取消来源；
+- Gateway 观察取消的时间；
+- 后端请求是否成功中止；
+- Cancellation Lag；
+- 已生成但未交付的 token；
+- 释放前后的 in-flight 与 KV 压力。
+
+<Callout type="warning" title="状态竞争">
+  正常完成、Deadline 和客户端取消可能同时发生。终态必须幂等，避免重复释放、重复计费或把正常完成记录成错误。
+</Callout>
+
+<Misconception correction="响应写入停止只证明下游不可用；必须观察后端调度状态或专门的取消确认，才能证明 GPU 工作终止。">
+  客户端断开后，框架会自动保证 GPU 立即停止。
+</Misconception>
+
+## 故障实验
+
+构造长输出请求，在不同时间点主动断开客户端：
+
+1. 首 token 前取消；
+2. 流式输出中取消；
+3. Gateway 队列中取消；
+4. 后端已经接近完成时取消。
+
+记录取消延迟、输出 token、引擎 Running/Waiting 和 KV 使用率，验证是否存在“连接已关、GPU 仍生成”。
+
+## 与其他概念的关系
+
+- [[SSE 与 OpenAI Streaming|KB-SRV-001]] 提供下游断开与回压信号；
+- [[Decode]] 是取消后最需要尽快停止的持续工作；
+- [[KV Cache]] 是取消成功后应被释放的关键资源；
+- Token Budget 的预留额度应在请求终止后退款，但退款不能早于资源状态确认。
+
+## 验收问题
+
+1. 为什么 socket close 不是 Cancellation 的终点？
+2. Queue Timeout 与 E2E Deadline 有什么区别？
+3. 如何验证后端真的停止，而不是只停止了响应写入？
+
+## 参考资料
+
+- [WHATWG Streams Standard](https://streams.spec.whatwg.org/)
+- [vLLM 文档](https://docs.vllm.ai/)
+
+<VersionBadge value="待在 llm-gateway 与目标推理引擎上验证" />
